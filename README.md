@@ -37,4 +37,4 @@ Claude сделает первый бэкап (один раз попросит 
 
 Новая версия шаблона не попадает в уже созданные репозитории сама. Чтобы обновить,
 напишите в сессии бэкапа: «обнови scripts/backup.py и CLAUDE.md из шаблона
-salva-svg/claude-artifacts-backup-kit».
+salva67media/claude-artifacts-backup-kit».
