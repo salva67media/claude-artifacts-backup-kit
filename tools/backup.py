@@ -10,9 +10,11 @@
   rewrite-blobs <folder> <map.json> <out_dir>    копия файлов с заменой /_blob/<старый id> на новые url (восстановление)
   comments <slug> <threads.json>                 записать треды комментариев в _comments.json папки
   retitle <slug> <new title>                     записать новое название (папка не переименовывается)
-  archive <slug>                                 перенести папку удалённого артефакта в archive/
+  archive <slug>                                 перенести папку удалённого артефакта в artifacts/archive/
   verify                                         сверить все папки с artifact.json
-  index                                          пересобрать manifest.json и README.md
+  index                                          пересобрать tools/manifest.json и README.md
+  migrate                                        один раз: перенести старую раскладку в artifacts/ и _type/
+  assemble <folder> <out_dir>                    собрать папку артефакта в исходном виде (восстановление страницей)
   plan <work_dir>                                сверить ответы list_artifacts, list_files, list_assets, read_asset из
                                                  журнала этой сессии с репозиторием и подготовить
                                                  work_dir: что скачать, meta.json и listing для ingest
@@ -32,6 +34,14 @@ ROOT = Path(__file__).resolve().parent.parent
 TYPE_DIRS = {"Design": "design", "Design System": "design-system", "Slides": "slides",
              "Docs": "doc", "": "page"}
 META_FILE = "artifact.json"
+ART = ROOT / "artifacts"          # все папки артефактов
+TYPE_DIR = "_type"                # файлы редактора (of_type) лежат в <папка>/_type/<исходный путь>
+MANIFEST = ROOT / "tools" / "manifest.json"
+
+
+def disk(rel, f):
+    """Путь файла внутри папки артефакта: файлы типа — под _type/, свои — по исходному пути."""
+    return f"{TYPE_DIR}/{rel}" if f.get("of_type") else rel
 BATCH_FILES, BATCH_BYTES, SINGLE_TEXT_MAX = 32, 4 * 1024 * 1024, 11 * 1024 * 1024
 HP = 12  # сколько символов sha256 сравнивать: Artifact отдаёт хеш укороченным
 
@@ -59,7 +69,7 @@ def now():
 
 
 def all_metas():
-    for p in sorted(ROOT.glob("**/" + META_FILE)):
+    for p in sorted(ART.glob("**/" + META_FILE)):
         if ".git" in p.parts:
             continue
         yield p.parent, json.loads(p.read_text())
@@ -70,7 +80,7 @@ def folder_for(meta):
         if m["slug"] == meta["slug"]:
             return d  # папка уже есть: никогда не переименовываем
     tdir = TYPE_DIRS.get(meta.get("type") or "", "other")
-    return ROOT / tdir / f"{slugify(meta['title'])}--{meta['slug'][:8]}"
+    return ART / tdir / f"{slugify(meta['title'])}--{meta['slug'][:8]}"
 
 
 def read_listing(path):
@@ -139,12 +149,13 @@ def cmd_ingest(meta_path, listing, src):
     for path in files:
         if service(path) and path not in {r["path"] for r in rows}:
             continue
-        target = dest / path
+        target = dest / disk(path, files[path])
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src / path, target)
+    keep = {disk(k, v) for k, v in files.items()}
     for p in sorted(dest.rglob("*"), reverse=True):  # зеркало: лишнее удаляем
         rel = p.relative_to(dest).as_posix()
-        if p.is_file() and rel != META_FILE and rel not in files:
+        if p.is_file() and rel != META_FILE and rel not in keep:
             p.unlink()
         elif p.is_dir() and not any(p.iterdir()):
             p.rmdir()
@@ -258,7 +269,7 @@ def cmd_retitle(slug, title):
 def cmd_archive(slug):
     for d, m in all_metas():
         if m["slug"] == slug and "archive" not in d.relative_to(ROOT).parts:
-            target = ROOT / "archive" / d.relative_to(ROOT)
+            target = ART / "archive" / d.relative_to(ART)
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(d), str(target))
             m["deleted_at"] = now()
@@ -273,13 +284,14 @@ def cmd_verify():
     bad = 0
     for d, m in all_metas():
         on_disk = {p.relative_to(d).as_posix() for p in d.rglob("*") if p.is_file()} - {META_FILE}
-        listed = set(m.get("files", {}))
+        where = {disk(k, v): k for k, v in m.get("files", {}).items()}
+        listed = set(where)
         for extra in sorted(on_disk - listed):
             print(f"{d.relative_to(ROOT)}: лишний файл {extra}"); bad += 1
         for miss in sorted(listed - on_disk):
             print(f"{d.relative_to(ROOT)}: нет файла {miss}"); bad += 1
         for path in sorted(on_disk & listed):
-            if sha256(d / path) != m["files"][path]["sha256"]:
+            if sha256(d / path) != m["files"][where[path]]["sha256"]:
                 print(f"{d.relative_to(ROOT)}: sha256 {path}"); bad += 1
     print("OK" if not bad else f"ОШИБОК: {bad}")
     sys.exit(1 if bad else 0)
@@ -292,24 +304,35 @@ def cmd_index():
         items.append({k: m.get(k) for k in ("slug", "title", "type", "url", "version", "updated_at",
                                              "backed_up_at", "deleted_at")} |
                      {"folder": rel, "files": len(m.get("files", {})),
-                      "bytes": sum(f["size"] for f in m.get("files", {}).values())})
-    items.sort(key=lambda x: (x["folder"].startswith("archive/"), x["folder"]))
-    (ROOT / "manifest.json").write_text(json.dumps(items, ensure_ascii=False, indent=2) + "\n")
+                      "bytes": sum(f["size"] for f in m.get("files", {}).values()),
+                      "own_files": sum(1 for f in m.get("files", {}).values() if not f.get("of_type")),
+                      "own_bytes": sum(f["size"] for f in m.get("files", {}).values() if not f.get("of_type"))})
+    items.sort(key=lambda x: (x["folder"].startswith("artifacts/archive/"), x["folder"]))
+    MANIFEST.write_text(json.dumps(items, ensure_ascii=False, indent=2) + "\n")
+    def mb(n):
+        return f"{n / 1048576:.1f} МБ" if n >= 104858 else f"{max(n, 1) // 1024 or 1} КБ"
+    live = [i for i in items if not i["folder"].startswith("artifacts/archive/")]
     lines = ["# Бэкап артефактов Claude", "",
-             "Физическая копия файлов артефактов. Как устроено и как восстановить: [CLAUDE.md](CLAUDE.md).",
-             "Этот файл генерирует `scripts/backup.py index`, руками не правится.", ""]
+             f"Артефактов: {len(live)}, в архиве: {len(items) - len(live)}. "
+             f"Ваших файлов: {mb(sum(i['own_bytes'] for i in live))}, "
+             f"с файлами редактора: {mb(sum(i['bytes'] for i in live))}.", "",
+             "Папки артефактов лежат в [`artifacts/`](artifacts). В каждой: `project/` и другие ваши файлы,",
+             "`_assets/` (картинки и стили), `_comments.json`, `_type/` (файлы редактора) и `artifact.json`.",
+             "Как устроено и как восстановить: [CLAUDE.md](CLAUDE.md). "
+             "Этот файл генерирует `tools/backup.py index`, руками не правится.", ""]
     for archived in (False, True):
-        rows = [i for i in items if i["folder"].startswith("archive/") == archived]
+        rows = [i for i in items if i["folder"].startswith("artifacts/archive/") == archived]
         if not rows:
             continue
         lines += ["## Удалённые в Claude" if archived else "## Артефакты", "",
-                  "| Название | Тип | Изменён в Claude | Файлов | Размер | Папка |",
-                  "| :- | :- | :- | -: | -: | :- |"]
+                  "| Название | Тип | Изменён в Claude | Ваших файлов | Размер | С редактором | Папка |",
+                  "| :- | :- | :- | -: | -: | -: | :- |"]
         for i in rows:
-            mb = f"{i['bytes'] / 1048576:.1f} МБ"
             title = (i["title"] or "Untitled").replace("|", "\\|")
+            name = i["folder"].rsplit("/", 1)[1]
             lines.append(f"| [{title}]({i['url']}) | {i['type'] or 'Страница'} | "
-                         f"{(i['updated_at'] or '')[:10]} | {i['files']} | {mb} | [`{i['folder']}`]({i['folder']}) |")
+                         f"{(i['updated_at'] or '')[:10]} | {i['own_files']} | {mb(i['own_bytes'])} | "
+                         f"{mb(i['bytes'])} | [`{name}`]({i['folder']}) |")
         lines.append("")
     (ROOT / "README.md").write_text("\n".join(lines))
     print(f"{len(items)} artifacts indexed")
@@ -387,7 +410,8 @@ def _tool(name, short):
 def _from_artifact_tool(text):
     """Ответ встроенного инструмента Artifact (list / list files / list assets) в тот же вид,
     что у инструментов claude-artifacts. id артефакта — id из ссылки, sha256 файлов — начало."""
-    if re.search(r"^\d+ published artifacts", text, re.M):
+    head = re.search(r"^(\d+) (?:published )?artifacts\b", text, re.M)
+    if head:
         out = []
         for rel, kind, title, url, upd in re.findall(
                 r"^- \((mine|shared)[^,)]*(?:, ([^)]*))?\) (.*) — (https://claude\.ai/artifact/\S+)"
@@ -395,7 +419,9 @@ def _from_artifact_tool(text):
             kind = "" if kind == "web page, not a Doc" else kind
             out.append({"slug": url.rsplit("/", 1)[1], "title": title, "url": url, "rel": rel,
                         "type_title": kind, "kind": kind, "updated_at": upd})
-        return ("list", out)
+        # есть ли следующая страница: сервер называет page_token / next_page_token
+        more = bool(re.search(r"page_token", text))
+        return ("list", out, int(head.group(1)), more)
     m = re.search(r"Published files of https://claude\.ai/artifact/(\S+) \(version ([^)]+)\)", text)
     if m:
         rows = [{"path": p, "content_type": ct, "size": int(s), "sha256": h} for p, ct, s, h in
@@ -435,11 +461,19 @@ def cmd_plan(work):
     после скачивания она подхватит новые файлы."""
     work = Path(work); work.mkdir(parents=True, exist_ok=True)
     listing, files, assets, texts = None, {}, {}, {}
+    list_total, list_more = None, False  # для встроенного Artifact: сколько всего и есть ли ещё страницы
     for name, inp, text in tool_calls():
         if name == "Artifact":  # встроенный инструмент Artifact: ответы текстом
             got = _from_artifact_tool(text)
             if got and got[0] == "list":
-                listing = got[1]
+                if inp.get("scope", "mine") != "mine" or inp.get("type") or inp.get("type_url"):
+                    continue  # чужие артефакты и списки по типу в бэкап не идут
+                if inp.get("page_token") and listing is not None:  # следующая страница списка
+                    seen = {a["url"] for a in listing}
+                    listing = listing + [a for a in got[1] if a["url"] not in seen]
+                else:
+                    listing = list(got[1])
+                list_total, list_more = got[2], got[3]
             elif got and got[0] == "files":
                 files[got[1]] = got[2]
             elif got and got[0] == "assets":
@@ -465,6 +499,12 @@ def cmd_plan(work):
                     texts[o["sha256"]] = body
     if listing is None:
         print("в журнале нет ответа list_artifacts: сначала вызвать его"); sys.exit(1)
+    incomplete = list_more or (list_total is not None and len(listing) < list_total)
+    if incomplete:
+        print(f"СТОП: список артефактов неполный (получено {len(listing)}"
+              + (f" из {list_total}" if list_total else "") + ") — дочитать Artifact list с page_token"
+              " из последнего ответа и снова запустить plan; ничего не архивировать")
+        sys.exit(1)
     mine = [a for a in listing if a.get("rel") == "mine"]
     if not mine:
         print("СТОП: список артефактов пуст, ничего не делаем"); sys.exit(1)
@@ -474,7 +514,7 @@ def cmd_plan(work):
     index = {}  # (size, sha256) -> файл, который уже есть
     for d, m in all_metas():
         for k, v in m.get("files", {}).items():
-            index.setdefault((v["size"], v["sha256"][:HP]), d / k)
+            index.setdefault((v["size"], v["sha256"][:HP]), d / disk(k, v))
     roots = [Path(os.environ["BACKUP_DOWNLOADS"])] if os.environ.get("BACKUP_DOWNLOADS") else []
     roots += [p for p in work.parent.glob("**/artifact-files") if p.is_dir()] + [work]
     for r in roots:  # всё, что уже скачано в этой сессии, тоже годится как источник
@@ -640,10 +680,60 @@ def cmd_comments(slug, src):
     print(f"{d.relative_to(ROOT)}: _comments.json")
 
 
+def cmd_migrate():
+    """Один раз: старая раскладка (<тип>/… и archive/ в корне, файлы типа рядом со своими,
+    scripts/backup.py, manifest.json в корне) -> artifacts/<тип>/…, файлы типа в _type/."""
+    moved = 0
+    for p in sorted(ROOT.glob("**/" + META_FILE)):
+        rel = p.parent.relative_to(ROOT)
+        if ".git" in rel.parts or rel.parts[0] in ("artifacts", "tools"):
+            continue
+        dest = ART / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(p.parent), str(dest))
+        moved += 1
+    for d, m in all_metas():
+        for k, v in m.get("files", {}).items():
+            src, dst = d / k, d / disk(k, v)
+            if src != dst and src.is_file() and not dst.exists():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(src), str(dst))
+        for q in sorted(d.rglob("*"), reverse=True):
+            if q.is_dir() and not any(q.iterdir()):
+                q.rmdir()
+    if (ROOT / "scripts" / "backup.py").exists():  # старое место скрипта
+        (ROOT / "scripts" / "backup.py").unlink()
+        if all(q.name == "__pycache__" for q in (ROOT / "scripts").iterdir()):
+            shutil.rmtree(ROOT / "scripts")
+    for old in ("manifest.json",):
+        if (ROOT / old).exists():
+            (ROOT / old).unlink()
+    for t in TYPE_DIRS.values():
+        if (ROOT / t).is_dir() and not any((ROOT / t).rglob("*")):
+            (ROOT / t).rmdir()
+    if (ROOT / "archive").is_dir() and not any((ROOT / "archive").rglob("*.json")):
+        shutil.rmtree(ROOT / "archive")
+    print(f"перенесено папок: {moved}; дальше verify и index")
+
+
+def cmd_assemble(folder, out):
+    """Собрать папку артефакта в исходном виде (все файлы по путям артефакта, файлы типа тоже) —
+    для восстановления веб-страницей, если тип больше не существует."""
+    d, out = ROOT / folder, Path(out)
+    m = json.loads((d / META_FILE).read_text())
+    n = 0
+    for k, v in m["files"].items():
+        if k.startswith("_assets/") or k == "_comments.json":
+            continue
+        (out / k).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(d / disk(k, v), out / k); n += 1
+    print(f"{out}: {n} файлов")
+
+
 if __name__ == "__main__":
     cmds = {"listing-from-json": cmd_listing_from_json, "batches": cmd_batches, "ingest": cmd_ingest,
             "archive": cmd_archive, "assets": cmd_assets, "plan": cmd_plan,
-            "extract-text": cmd_extract_text, "rewrite-blobs": cmd_rewrite_blobs, "retitle": cmd_retitle, "comments": cmd_comments, "verify": cmd_verify, "index": cmd_index}
+            "extract-text": cmd_extract_text, "rewrite-blobs": cmd_rewrite_blobs, "retitle": cmd_retitle, "comments": cmd_comments, "migrate": cmd_migrate, "assemble": cmd_assemble, "verify": cmd_verify, "index": cmd_index}
     if len(sys.argv) < 2 or sys.argv[1] not in cmds:
         print(__doc__); sys.exit(2)
     cmds[sys.argv[1]](*sys.argv[2:])
