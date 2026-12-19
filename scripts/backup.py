@@ -33,6 +33,7 @@ TYPE_DIRS = {"Design": "design", "Design System": "design-system", "Slides": "sl
              "Docs": "doc", "": "page"}
 META_FILE = "artifact.json"
 BATCH_FILES, BATCH_BYTES, SINGLE_TEXT_MAX = 32, 4 * 1024 * 1024, 11 * 1024 * 1024
+HP = 12  # сколько символов sha256 сравнивать: Artifact отдаёт хеш укороченным
 
 TRANSLIT = dict(zip("абвгдеёзийклмнопрстуфхыэ", "abvgdeezijklmnoprstufhye"))
 TRANSLIT.update({"ж": "zh", "ц": "c", "ч": "ch", "ш": "sh", "щ": "sch", "ю": "yu", "я": "ya",
@@ -469,16 +470,17 @@ def cmd_plan(work):
         print("СТОП: список артефактов пуст, ничего не делаем"); sys.exit(1)
     metas = {m["slug"]: (d, m) for d, m in all_metas() if "archive" not in d.relative_to(ROOT).parts}
     by_url = {m.get("url"): m["slug"] for _, m in metas.values()}
+    type_slugs = {m.get("type"): m["type_slug"] for _, m in all_metas() if m.get("type_slug")}
     index = {}  # (size, sha256) -> файл, который уже есть
     for d, m in all_metas():
         for k, v in m.get("files", {}).items():
-            index.setdefault((v["size"], v["sha256"][:32]), d / k)
+            index.setdefault((v["size"], v["sha256"][:HP]), d / k)
     roots = [Path(os.environ["BACKUP_DOWNLOADS"])] if os.environ.get("BACKUP_DOWNLOADS") else []
     roots += [p for p in work.parent.glob("**/artifact-files") if p.is_dir()] + [work]
     for r in roots:  # всё, что уже скачано в этой сессии, тоже годится как источник
         for c in r.rglob("*"):
             if c.is_file():
-                index.setdefault((c.stat().st_size, sha256(c)[:32]), c)
+                index.setdefault((c.stat().st_size, sha256(c)[:HP]), c)
     report = {k: [] for k in ("changed", "new", "same", "retitle", "docs", "no_files", "assets",
                               "archive", "skipped", "db")}
     for a in mine:
@@ -517,7 +519,7 @@ def cmd_plan(work):
                 dst = stage / f["path"]
                 if dst.is_file() and dst.stat().st_size == f["size"] and sha256(dst).startswith(f["sha256"]):
                     continue
-                src = index.get((f["size"], f["sha256"][:32]))
+                src = index.get((f["size"], f["sha256"][:HP]))
                 if not src:
                     for dd in dl_dirs:
                         c = dd / f["path"]
@@ -525,7 +527,7 @@ def cmd_plan(work):
                             src = c; break
                 if src:
                     dst.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(src, dst)
-                    index.setdefault((f["size"], f["sha256"][:32]), dst)
+                    index.setdefault((f["size"], f["sha256"][:HP]), dst)
                 else:
                     dl.append(f)
         too_big = [f for f in dl if f["size"] > SINGLE_TEXT_MAX or
@@ -552,7 +554,7 @@ def cmd_plan(work):
             meta = {k: v for k, v in old.items() if k not in ("files", "backed_up_at")}
             meta["title"] = old.get("title")
         else:
-            meta = {"slug": slug, "title": title, "type": kind, "type_slug": a.get("type_slug") or lf.get("type_slug"),
+            meta = {"slug": slug, "title": title, "type": kind, "type_slug": a.get("type_slug") or lf.get("type_slug") or type_slugs.get(kind),
                     "url": url, "assets": 0}
         if lf.get("blank") is not None:
             meta["blank"] = bool(lf["blank"])
@@ -579,7 +581,7 @@ def cmd_plan(work):
                     dst = adir / name
                     if dst.is_file() and sha256(dst) == x["sha256"]:
                         continue
-                    cand = [index.get((x["size_bytes"], x["sha256"][:32]))]
+                    cand = [index.get((x["size_bytes"], x["sha256"][:HP]))]
                     cand += [c for dd in dl_dirs for c in sorted(dd.glob(x["opaque_id"] + ".*"))]
                     src = next((c for c in cand if c and c.is_file() and c.stat().st_size == x["size_bytes"]
                                 and sha256(c) == x["sha256"]), None)
@@ -589,11 +591,16 @@ def cmd_plan(work):
                         dst.write_bytes(texts[x["sha256"]])
                     else:
                         need.append(x["opaque_id"]); continue
-                    index.setdefault((x["size_bytes"], x["sha256"][:32]), dst)
+                    index.setdefault((x["size_bytes"], x["sha256"][:HP]), dst)
                 (work / f"{key}.assets-dl.json").write_text(json.dumps(need))
                 report["assets"].append((key, slug, len(srv), need))
     listed = {a["slug"] for a in mine} | {by_url.get(a.get("url")) for a in mine}
     report["archive"] = [(s, m.get("url")) for s, (_, m) in metas.items() if s not in listed]
+    if not report["docs"]:
+        kept = [x for x in report["archive"] if metas[x[0]][1].get("type") == "Docs"]
+        report["archive"] = [x for x in report["archive"] if x not in kept]
+        for s, url in kept:
+            print(f"ДОКУМЕНТ НЕ В СПИСКЕ {s} ({url}): список не показал ни одного документа — не архивируем, назвать в отчёте")
     p = print
     p(f"Артефактов в списке: {len(mine)}, в репозитории: {len(metas)}")
     for key, slug, n, k, b, title in report["new"]:
