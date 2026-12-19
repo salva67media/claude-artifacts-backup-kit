@@ -8,11 +8,12 @@
   assets <slug> <list_assets.json> <src_dir>     добавить ассеты (/_blob/…) в _assets/ папки артефакта
   extract-text <tool-result.txt> <out>           вынуть текст ассета из сохранённого ответа read_asset
   rewrite-blobs <folder> <map.json> <out_dir>    копия файлов с заменой /_blob/<старый id> на новые url (восстановление)
+  comments <slug> <threads.json>                 записать треды комментариев в _comments.json папки
   retitle <slug> <new title>                     записать новое название (папка не переименовывается)
   archive <slug>                                 перенести папку удалённого артефакта в archive/
   verify                                         сверить все папки с artifact.json
   index                                          пересобрать manifest.json и README.md
-  plan <work_dir>                                сверить ответы Artifact (list, files, assets) из
+  plan <work_dir>                                сверить ответы list_artifacts, list_files, list_assets, read_asset из
                                                  журнала этой сессии с репозиторием и подготовить
                                                  work_dir: что скачать, meta.json и listing для ingest
 
@@ -129,12 +130,13 @@ def cmd_ingest(meta_path, listing, src):
     old = dest / META_FILE
     created = not old.exists()
     prev = json.loads(old.read_text()) if not created else {}
-    for k, v in prev.get("files", {}).items():  # ассеты обновляет только команда assets
-        if k.startswith("_assets/") and k not in files:
+    service = lambda k: k.startswith("_assets/") or k == "_comments.json"
+    for k, v in prev.get("files", {}).items():  # ассеты и комментарии обновляют команды assets и comments
+        if service(k) and k not in files:
             files[k] = v
     dest.mkdir(parents=True, exist_ok=True)
     for path in files:
-        if path.startswith("_assets/") and path not in {r["path"] for r in rows}:
+        if service(path) and path not in {r["path"] for r in rows}:
             continue
         target = dest / path
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -312,153 +314,306 @@ def cmd_index():
     print(f"{len(items)} artifacts indexed")
 
 
-TOOL_MARKERS = ("published artifacts", "Published files of", "Assets of")
-
-
-def transcript_texts():
-    """Ответы инструментов из журнала текущей сессии Claude Code, по порядку.
-    Журнал: ~/.claude/projects/<путь репозитория через ->/*.jsonl, берём самый свежий.
-    Путь можно задать переменной BACKUP_TRANSCRIPT."""
+def _journal_path():
     path = os.environ.get("BACKUP_TRANSCRIPT")
-    if not path:
-        d = Path.home() / ".claude" / "projects" / str(ROOT).replace("/", "-")
-        logs = sorted(d.glob("*.jsonl"), key=lambda p: p.stat().st_mtime)
-        if not logs:  # сессия открыта не в папке репозитория: берём самый свежий журнал
-            logs = sorted(d.parent.glob("*/*.jsonl"), key=lambda p: p.stat().st_mtime)
-        if not logs:
-            print(f"нет журнала сессии в {d.parent}; задайте BACKUP_TRANSCRIPT"); sys.exit(1)
-        path = logs[-1]
+    if path:
+        return Path(path)
+    base = Path.home() / ".claude" / "projects"
+    d = base / re.sub(r"[^A-Za-z0-9]", "-", str(ROOT))
+    logs = sorted(d.glob("*.jsonl"), key=lambda p: p.stat().st_mtime)
+    if not logs:  # сессия открыта не в папке репозитория: берём самый свежий журнал
+        logs = sorted(base.glob("*/*.jsonl"), key=lambda p: p.stat().st_mtime)
+    if not logs:
+        print(f"нет журнала сессии в {base}; задайте BACKUP_TRANSCRIPT"); sys.exit(1)
+    return logs[-1]
 
-    def walk(o):
-        if isinstance(o, dict):
-            for v in o.values():
-                yield from walk(v)
-        elif isinstance(o, list):
-            for v in o:
-                yield from walk(v)
-        elif isinstance(o, str) and any(m in o for m in TOOL_MARKERS):
-            yield o
 
-    for line in open(path, encoding="utf-8"):  # только ответы инструментов, не наши вызовы
+def _result_text(content):
+    """Текст ответа инструмента; большой ответ журнал хранит в отдельном файле (persisted-output)."""
+    if isinstance(content, list):
+        text = "".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+    else:
+        text = content if isinstance(content, str) else ""
+    m = re.search(r"<persisted-output>.*?saved to: (\S+)", text, re.S)
+    if m and Path(m.group(1)).is_file():
+        text = Path(m.group(1)).read_text(encoding="utf-8", errors="replace")
+        if text.lstrip().startswith("["):
+            try:
+                text = _result_text(json.loads(text))
+            except ValueError:
+                pass
+    return text
+
+
+def tool_calls():
+    """(имя инструмента, вход, текст ответа) по порядку из журнала текущей сессии Claude Code.
+    Журнал: ~/.claude/projects/<путь репозитория>/*.jsonl (самый свежий), или BACKUP_TRANSCRIPT."""
+    uses = {}
+    for line in open(_journal_path(), encoding="utf-8"):
         try:
             o = json.loads(line)
         except ValueError:
             continue
-        content = o.get("message", {}).get("content") if o.get("type") == "user" else None
+        content = o.get("message", {}).get("content")
         for item in content if isinstance(content, list) else []:
-            if isinstance(item, dict) and item.get("type") == "tool_result":
-                yield from walk(item.get("content"))
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "tool_use":
+                uses[item.get("id")] = (item.get("name", ""), item.get("input") or {})
+            elif item.get("type") == "tool_result" and item.get("tool_use_id") in uses:
+                name, inp = uses[item["tool_use_id"]]
+                yield name, inp, _result_text(item.get("content"))
+
+
+def _json_with(text, key):
+    """Первый JSON-объект в тексте, у которого есть ключ key."""
+    t = re.sub(r"</?untrusted-document-[0-9a-f]+>", "", text)
+    dec = json.JSONDecoder()
+    for m in re.finditer(r"\{", t):
+        try:
+            o = dec.raw_decode(t[m.start():])[0]
+        except ValueError:
+            continue
+        if isinstance(o, dict) and key in o:
+            return o
+    return None
+
+
+def _tool(name, short):
+    return name == short or name.endswith("__" + short) or name.endswith("_" + short)
+
+
+def _from_artifact_tool(text):
+    """Ответ встроенного инструмента Artifact (list / list files / list assets) в тот же вид,
+    что у инструментов claude-artifacts. id артефакта — id из ссылки, sha256 файлов — начало."""
+    if re.search(r"^\d+ published artifacts", text, re.M):
+        out = []
+        for rel, kind, title, url, upd in re.findall(
+                r"^- \((mine|shared)[^,)]*(?:, ([^)]*))?\) (.*) — (https://claude\.ai/artifact/\S+)"
+                r" — updated (\S+)", text, re.M):
+            kind = "" if kind == "web page, not a Doc" else kind
+            out.append({"slug": url.rsplit("/", 1)[1], "title": title, "url": url, "rel": rel,
+                        "type_title": kind, "kind": kind, "updated_at": upd})
+        return ("list", out)
+    m = re.search(r"Published files of https://claude\.ai/artifact/(\S+) \(version ([^)]+)\)", text)
+    if m:
+        rows = [{"path": p, "content_type": ct, "size": int(s), "sha256": h} for p, ct, s, h in
+                re.findall(r'^- "(.+?)"  (\S+)  (\d+) bytes  sha256 ([0-9a-f]+)', text, re.M)]
+        return ("files", m.group(1), {"slug": m.group(1), "version": m.group(2), "files": rows})
+    m = re.search(r"^Assets of https://claude\.ai/artifact/([^:\s]+):", text, re.M)
+    if m:
+        rows = [{"opaque_id": i, "url": u, "content_type": ct, "size_bytes": int(s), "sha256": h}
+                for u, i, ct, s, h in re.findall(
+                    r"^- (/_blob/([0-9a-f]+))  (\S+)  (\d+) bytes  \S+  sha256 ([0-9a-f]{64})", text, re.M)]
+        return ("assets", m.group(1), rows)
+    return None
 
 
 def is_type_file(meta_type, path):
     return bool(meta_type) and (path.startswith("artifact-type/") or path in ("SKILL.md", "index.html"))
 
 
+def _downloads(work, slug):
+    """Папки, куда клиент сохраняет файлы read_file (paths) и read_asset: …/artifact-files/<slug>/"""
+    roots = [Path(os.environ["BACKUP_DOWNLOADS"])] if os.environ.get("BACKUP_DOWNLOADS") else []
+    roots += [p for p in Path(work).parent.glob("**/artifact-files") if p.is_dir()]
+    return [r / slug for r in roots if (r / slug).is_dir()]
+
+
 def cmd_plan(work):
-    """Читает последние ответы Artifact list / list files / list assets из журнала сессии
-    и для каждого артефакта готовит в work_dir:
-      <key>.tsv        listing для ingest (sha256 — начало, как отдаёт сервер)
-      <key>.meta.json  meta для ingest
-      <key>/           файлы без изменений уже скопированы из репозитория
-      <key>.dl.json    пути, которые осталось скачать (Artifact read, out_dir=<work>/<key>)
+    """Читает последние ответы list_artifacts / list_files / list_assets / read_asset из журнала
+    сессии и для каждого артефакта готовит в work_dir:
+      <key>.tsv          listing для ingest
+      <key>.meta.json    meta для ingest
+      <key>/             файлы, которые уже есть (в репозитории или скачаны), скопированы сюда
+      <key>.dl.json      пути, которые осталось скачать (read_file с paths, пачками)
+      <key>.dl-batches.json  те же пути, разбитые на пачки для read_file
       <key>.assets.json  список ассетов для команды assets (если ассеты изменились)
-    и печатает план. <key> — id из ссылки артефакта."""
+      <key>_assets/      ассеты, которые уже есть; <key>.assets-dl.json — какие осталось скачать
+    и печатает план. <key> — первые 8 символов slug. Команду можно запускать повторно:
+    после скачивания она подхватит новые файлы."""
     work = Path(work); work.mkdir(parents=True, exist_ok=True)
-    listing, files, assets = None, {}, {}
-    for t in transcript_texts():
-        if re.search(r"^\d+ published artifacts", t, re.M):
-            listing = re.findall(r"^- \((mine|shared)[^,)]*(?:, ([^)]*))?\) (.*) — (https://claude\.ai/artifact/\S+)"
-                                 r" — updated (\S+)", t, re.M)
-        m = re.search(r"Published files of (\S+) \(version ([^)]+)\)", t)
-        if m:
-            files[m.group(1)] = (m.group(2), re.findall(
-                r'^- "(.+?)"  (\S+)  (\d+) bytes  sha256 ([0-9a-f]+)', t, re.M))
-        m = re.match(r"(?:<[^>]+>\s*)*Assets of (\S+):", t)
-        if m:
-            assets[m.group(1)] = re.findall(
-                r"^- (/_blob/([0-9a-f]+))  (\S+)  (\d+) bytes  \S+  sha256 ([0-9a-f]{64})", t, re.M)
+    listing, files, assets, texts = None, {}, {}, {}
+    for name, inp, text in tool_calls():
+        if name == "Artifact":  # встроенный инструмент Artifact: ответы текстом
+            got = _from_artifact_tool(text)
+            if got and got[0] == "list":
+                listing = got[1]
+            elif got and got[0] == "files":
+                files[got[1]] = got[2]
+            elif got and got[0] == "assets":
+                assets[got[1]] = got[2]
+        elif _tool(name, "list_artifacts") and not inp.get("type"):
+            o = _json_with(text, "artifacts")
+            if o is not None:
+                listing = (listing or []) + o["artifacts"] if inp.get("cursor") else list(o["artifacts"])
+        elif _tool(name, "list_files"):
+            o = _json_with(text, "files")
+            if o and o.get("slug"):
+                files[o["slug"]] = o
+        elif _tool(name, "list_assets") and inp.get("slug"):
+            o = _json_with(text, "assets")
+            if o is not None:
+                assets[inp["slug"]] = o["assets"] if not inp.get("after") else assets.get(inp["slug"], []) + o["assets"]
+        elif _tool(name, "read_asset"):
+            o = _json_with(text, "opaque_id")
+            m = re.search(r"<(untrusted-document-[0-9a-f]+)>", text)
+            if o and m and o.get("sha256"):
+                body = text[m.end():text.rfind(f"</{m.group(1)}>")].encode("utf-8")
+                if hashlib.sha256(body).hexdigest() == o["sha256"]:
+                    texts[o["sha256"]] = body
     if listing is None:
-        print("в журнале нет ответа Artifact list: сначала вызвать его"); sys.exit(1)
-    mine = [x for x in listing if x[0] == "mine"]
+        print("в журнале нет ответа list_artifacts: сначала вызвать его"); sys.exit(1)
+    mine = [a for a in listing if a.get("rel") == "mine"]
     if not mine:
         print("СТОП: список артефактов пуст, ничего не делаем"); sys.exit(1)
-    metas = {m["url"]: (d, m) for d, m in all_metas() if "archive" not in d.relative_to(ROOT).parts}
-    index = {}
+    metas = {m["slug"]: (d, m) for d, m in all_metas() if "archive" not in d.relative_to(ROOT).parts}
+    by_url = {m.get("url"): m["slug"] for _, m in metas.values()}
+    index = {}  # (size, sha256) -> файл, который уже есть
     for d, m in all_metas():
         for k, v in m.get("files", {}).items():
             index.setdefault((v["size"], v["sha256"][:32]), d / k)
-    type_slugs = {m.get("type"): m.get("type_slug") for _, m in metas.values() if m.get("type_slug")}
-    report = {"changed": [], "new": [], "same": [], "retitle": [], "docs": [], "no_files": [],
-              "assets": [], "archive": []}
-    for _, kind, title, url, updated in mine:
-        key = url.rsplit("/", 1)[1]
-        kind = {"web page, not a Doc": ""}.get(kind or "", kind or "")
-        d, old = metas.get(url, (None, None))
+    roots = [Path(os.environ["BACKUP_DOWNLOADS"])] if os.environ.get("BACKUP_DOWNLOADS") else []
+    roots += [p for p in work.parent.glob("**/artifact-files") if p.is_dir()] + [work]
+    for r in roots:  # всё, что уже скачано в этой сессии, тоже годится как источник
+        for c in r.rglob("*"):
+            if c.is_file():
+                index.setdefault((c.stat().st_size, sha256(c)[:32]), c)
+    report = {k: [] for k in ("changed", "new", "same", "retitle", "docs", "no_files", "assets",
+                              "archive", "skipped", "db")}
+    for a in mine:
+        slug, title, url = a["slug"], a.get("title") or "", a.get("url")
+        slug = slug if slug in metas else by_url.get(url, slug)
+        key = slug[:8]
+        kind = a.get("type_title") or ""
+        if "doc" in (a.get("kind") or "").lower() and "not a doc" not in a["kind"].lower():
+            kind = "Docs"
+        d, old = metas.get(slug, (None, None))
         if old and old.get("title") != title:
-            report["retitle"].append((old["slug"], title))
+            report["retitle"].append((slug, title))
         if kind == "Docs":
             report["docs"].append((url, d.relative_to(ROOT).as_posix() if d else "новый"))
             continue
-        if url not in files:
-            report["no_files"].append(url); continue
-        ver, rows = files[url]
-        old_files = {k: v for k, v in (old or {}).get("files", {}).items() if not k.startswith("_assets/")}
+        if a.get("database") or a.get("has_database"):
+            report["db"].append(url)
+        lf = files.get(a["slug"])
+        if not lf:
+            report["no_files"].append((a["slug"], title)); continue
+        ver = lf.get("version")
+        if a.get("version") and ver != a.get("version"):
+            print(f"ВНИМАНИЕ {key}: версия list_files {ver} ≠ list_artifacts {a.get('version')} — повторить list_files")
+        rows = []
+        for f in lf["files"]:
+            if not f.get("sha256") or f.get("size") is None:
+                report["skipped"].append((key, f["path"], "нет sha256/size (файл из другого артефакта или одиночная страница)"))
+                continue
+            rows.append(f)
+        dl_dirs = _downloads(work, a["slug"])
         stage, dl = work / key, []
-        with open(work / f"{key}.tsv", "w") as f:
-            for path, _ct, size, pre in rows:
-                of = is_type_file(kind, path)
-                f.write(f"{size}\t{int(of)}\t{path}\t{pre}\n")
-                src = index.get((int(size), pre[:32]))
-                dst = stage / path
-                if not dst.exists():
-                    if src:
-                        dst.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(src, dst)
-                    else:
-                        dl.append(path)
-        changed = set(old_files) != {r[0] for r in rows} or any(
-            not (o := old_files.get(p)) or o["size"] != int(s) or not o["sha256"].startswith(pre)
-            for p, _c, s, pre in rows)
-        (work / f"{key}.dl.json").write_text(json.dumps(dl, ensure_ascii=False))
+        with open(work / f"{key}.tsv", "w") as out:
+            for f in rows:
+                of = bool(f.get("of_type")) if "of_type" in f else is_type_file(kind, f["path"])
+                out.write(f"{f['size']}\t{int(of)}\t{f['path']}\t{f['sha256']}\n")
+                dst = stage / f["path"]
+                if dst.is_file() and dst.stat().st_size == f["size"] and sha256(dst).startswith(f["sha256"]):
+                    continue
+                src = index.get((f["size"], f["sha256"][:32]))
+                if not src:
+                    for dd in dl_dirs:
+                        c = dd / f["path"]
+                        if c.is_file() and c.stat().st_size == f["size"] and sha256(c).startswith(f["sha256"]):
+                            src = c; break
+                if src:
+                    dst.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(src, dst)
+                    index.setdefault((f["size"], f["sha256"][:32]), dst)
+                else:
+                    dl.append(f)
+        too_big = [f for f in dl if f["size"] > SINGLE_TEXT_MAX or
+                   (f["size"] > BATCH_BYTES and not f.get("content_type", "").startswith(("text/", "application/json", "application/javascript")))]
+        for f in too_big:
+            report["skipped"].append((key, f["path"], f"{f['size']} байт — больше предела read_file"))
+        dl = [f for f in dl if f not in too_big]
+        batches, cur, size = [], [], 0
+        for f in dl:
+            if f["size"] > BATCH_BYTES:
+                batches.append([f["path"]]); continue
+            if cur and (len(cur) == BATCH_FILES or size + f["size"] > BATCH_BYTES):
+                batches.append(cur); cur, size = [], 0
+            cur.append(f["path"]); size += f["size"]
+        if cur:
+            batches.append(cur)
+        (work / f"{key}.dl.json").write_text(json.dumps([f["path"] for f in dl], ensure_ascii=False))
+        (work / f"{key}.dl-batches.json").write_text(json.dumps(batches, ensure_ascii=False))
+        old_files = {k: v for k, v in (old or {}).get("files", {}).items()
+                     if not k.startswith("_assets/") and k != "_comments.json"}
+        changed = set(old_files) != {f["path"] for f in rows} or any(
+            not old_files[f["path"]]["sha256"].startswith(f["sha256"]) or old_files[f["path"]]["size"] != f["size"] for f in rows if f["path"] in old_files)
         if old:
             meta = {k: v for k, v in old.items() if k not in ("files", "backed_up_at")}
+            meta["title"] = old.get("title")
         else:
-            meta = {"slug": key, "title": title, "type": kind, "type_slug": type_slugs.get(kind), "url": url,
-                    "assets": 0, "note": "slug (UUID) недоступен инструментам сессии: записан id из ссылки"}
-        meta.update({"version": ver, "updated_at": updated if not old or old.get("version") != ver
+            meta = {"slug": slug, "title": title, "type": kind, "type_slug": a.get("type_slug") or lf.get("type_slug"),
+                    "url": url, "assets": 0}
+        if lf.get("blank") is not None:
+            meta["blank"] = bool(lf["blank"])
+        meta.update({"version": ver, "updated_at": a.get("updated_at") if not old or old.get("version") != ver
                      else old.get("updated_at")})
         (work / f"{key}.meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2))
         if not old:
-            report["new"].append((key, len(rows), len(dl), title))
+            report["new"].append((key, slug, len(rows), len(dl), len(batches), title))
         elif changed or old.get("version") != ver:
-            report["changed"].append((key, len(rows), len(dl), d.relative_to(ROOT).as_posix()))
+            report["changed"].append((key, slug, len(rows), len(dl), len(batches), d.relative_to(ROOT).as_posix()))
         else:
             report["same"].append(key)
-        if url in assets:
-            srv = assets[url]
+        if a["slug"] in assets:
+            srv = assets[a["slug"]]
             aj = d / "_assets/assets.json" if d else None
-            loc = {(a["opaque_id"], a["sha256"]) for a in json.loads(aj.read_text())} if aj and aj.exists() else set()
-            if {(a[1], a[4]) for a in srv} != loc:
-                lst = [{"opaque_id": a[1], "url": a[0], "content_type": a[2], "size_bytes": int(a[3]),
-                        "sha256": a[4]} for a in srv]
+            loc = {(x["opaque_id"], x["sha256"]) for x in json.loads(aj.read_text())} if aj and aj.exists() else set()
+            if {(x["opaque_id"], x["sha256"]) for x in srv} != loc:
+                lst = [{k: x.get(k) for k in ("opaque_id", "url", "content_type", "size_bytes", "sha256")} for x in srv]
                 (work / f"{key}.assets.json").write_text(json.dumps(lst, ensure_ascii=False, indent=2))
-                report["assets"].append((key, [a[1] for a in srv]))
-    listed = {x[3] for x in mine}
-    report["archive"] = [(m["slug"], u) for u, (_, m) in metas.items() if u not in listed]
-    p = lambda *a: print(*a)
+                adir, need = work / f"{key}_assets", []
+                adir.mkdir(exist_ok=True)
+                for x in srv:
+                    name = f"{x['opaque_id']}.{EXT.get(x['content_type'], 'bin')}"
+                    dst = adir / name
+                    if dst.is_file() and sha256(dst) == x["sha256"]:
+                        continue
+                    cand = [index.get((x["size_bytes"], x["sha256"][:32]))]
+                    cand += [c for dd in dl_dirs for c in sorted(dd.glob(x["opaque_id"] + ".*"))]
+                    src = next((c for c in cand if c and c.is_file() and c.stat().st_size == x["size_bytes"]
+                                and sha256(c) == x["sha256"]), None)
+                    if src:
+                        shutil.copyfile(src, dst)
+                    elif x["sha256"] in texts:
+                        dst.write_bytes(texts[x["sha256"]])
+                    else:
+                        need.append(x["opaque_id"]); continue
+                    index.setdefault((x["size_bytes"], x["sha256"][:32]), dst)
+                (work / f"{key}.assets-dl.json").write_text(json.dumps(need))
+                report["assets"].append((key, slug, len(srv), need))
+    listed = {a["slug"] for a in mine} | {by_url.get(a.get("url")) for a in mine}
+    report["archive"] = [(s, m.get("url")) for s, (_, m) in metas.items() if s not in listed]
+    p = print
     p(f"Артефактов в списке: {len(mine)}, в репозитории: {len(metas)}")
-    for key, n, k, title in report["new"]:
-        p(f"НОВЫЙ {key} «{title}»: файлов {n}, скачать {k} → out_dir {work / key}, пути в {key}.dl.json")
-    for key, n, k, folder in report["changed"]:
-        p(f"ИЗМЕНЁН {key} ({folder}): файлов {n}, скачать {k} → out_dir {work / key}, пути в {key}.dl.json")
+    for key, slug, n, k, b, title in report["new"]:
+        p(f"НОВЫЙ {key} «{title}» ({slug}): файлов {n}, скачать {k} ({b} пачек read_file из {key}.dl-batches.json)")
+    for key, slug, n, k, b, folder in report["changed"]:
+        p(f"ИЗМЕНЁН {key} ({folder}, {slug}): файлов {n}, скачать {k} ({b} пачек read_file из {key}.dl-batches.json)")
     p(f"без изменений: {len(report['same'])}")
     for slug, title in report["retitle"]:
         p(f"ПЕРЕИМЕНОВАН {slug}: retitle {slug} «{title}»")
-    for key, ids in report["assets"]:
-        p(f"АССЕТЫ {key}: скачать {len(ids)} ассетов в {work / (key + '_assets')}, затем assets <slug> {key}.assets.json")
+    for key, slug, n, need in report["assets"]:
+        p(f"АССЕТЫ {key} ({slug}): {n} ассетов, осталось скачать read_asset: {len(need)} {need if need else ''}".rstrip()
+          + (f"; затем assets {slug} {work / (key + '.assets.json')} {work / (key + '_assets')}" if not need else ""))
     for url, folder in report["docs"]:
         p(f"ДОКУМЕНТ {url} ({folder}): сверить ревизию вручную")
-    for url in report["no_files"]:
-        p(f"НЕТ СПИСКА ФАЙЛОВ {url}: вызвать Artifact list scope=files")
+    for slug, title in report["no_files"]:
+        p(f"НЕТ СПИСКА ФАЙЛОВ {slug} «{title}»: вызвать list_files")
+    for key, path, why in report["skipped"]:
+        p(f"НЕ ВЫГРУЖАЕТСЯ {key} {path}: {why}")
+    for url in report["db"]:
+        p(f"БАЗА ДАННЫХ {url}: данные базы не выгружаются")
     if len(report["archive"]) > 2:
         p(f"СТОП: пропало {len(report['archive'])} артефактов — не архивировать, сообщить владельцу")
     else:
@@ -466,10 +621,22 @@ def cmd_plan(work):
             p(f"ПРОПАЛ {slug} ({url}): archive {slug}")
 
 
+def cmd_comments(slug, src):
+    """Положить треды комментариев (JSON) в _comments.json папки артефакта и учесть в artifact.json."""
+    d, m = find_meta(slug)
+    data = json.loads(Path(src).read_text())
+    target = d / "_comments.json"
+    target.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    m.setdefault("files", {})["_comments.json"] = {"size": target.stat().st_size, "sha256": sha256(target),
+                                                   "of_type": False}
+    (d / META_FILE).write_text(json.dumps(m, ensure_ascii=False, indent=2) + "\n")
+    print(f"{d.relative_to(ROOT)}: _comments.json")
+
+
 if __name__ == "__main__":
     cmds = {"listing-from-json": cmd_listing_from_json, "batches": cmd_batches, "ingest": cmd_ingest,
             "archive": cmd_archive, "assets": cmd_assets, "plan": cmd_plan,
-            "extract-text": cmd_extract_text, "rewrite-blobs": cmd_rewrite_blobs, "retitle": cmd_retitle, "verify": cmd_verify, "index": cmd_index}
+            "extract-text": cmd_extract_text, "rewrite-blobs": cmd_rewrite_blobs, "retitle": cmd_retitle, "comments": cmd_comments, "verify": cmd_verify, "index": cmd_index}
     if len(sys.argv) < 2 or sys.argv[1] not in cmds:
         print(__doc__); sys.exit(2)
     cmds[sys.argv[1]](*sys.argv[2:])
