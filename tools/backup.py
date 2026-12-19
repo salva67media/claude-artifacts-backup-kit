@@ -15,8 +15,8 @@
   index                                          пересобрать tools/manifest.json и README.md
   migrate                                        один раз: перенести старую раскладку в artifacts/ и _type/
   assemble <folder> <out_dir>                    собрать папку артефакта в исходном виде (восстановление страницей)
-  update-kit                                     подтянуть CLAUDE.md и tools/backup.py из последней версии
-                                                 (тега vN) кита; .claude/settings.json не трогает
+  update-kit                                     подтянуть CLAUDE.md и tools/backup.py из релизной ветки
+                                                 stable кита; .claude/settings.json не трогает
   plan <work_dir>                                сверить ответы list_artifacts, list_files, list_assets, read_asset из
                                                  журнала этой сессии с репозиторием и подготовить
                                                  work_dir: что скачать, meta.json и listing для ingest
@@ -44,6 +44,7 @@ MANIFEST = ROOT / "tools" / "manifest.json"
 KIT_REPO = os.environ.get("BACKUP_KIT_REPO", "https://github.com/salva67media/claude-artifacts-backup-kit")
 KIT_FILES = ["CLAUDE.md", "tools/backup.py"]   # что приходит из кита; settings.json — только вручную
 KIT_VERSION = ROOT / "tools" / "kit-version"
+KIT_BRANCH = os.environ.get("BACKUP_KIT_BRANCH", "stable")   # релизная ветка кита
 
 
 def disk(rel, f):
@@ -737,38 +738,35 @@ def cmd_assemble(folder, out):
     print(f"{out}: {n} файлов")
 
 
-def _ver(tag):
-    m = re.fullmatch(r"v(\d+(?:\.\d+)*)", tag)
-    return tuple(int(x) for x in m.group(1).split(".")) if m else None
-
-
 def _git(*args, cwd=None):
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, timeout=300, check=True).stdout
 
 
 def cmd_update_kit():
-    """Взять CLAUDE.md и tools/backup.py из последнего тега vN кита. Сбой сети или проверки
-    не мешает бэкапу: печатаем причину и оставляем как было (код выхода 0)."""
+    """Взять CLAUDE.md и tools/backup.py из релизной ветки кита (stable). Версия — коммит ветки.
+    Сбой сети или проверки не мешает бэкапу: печатаем причину и оставляем как было (код выхода 0)."""
     cur = KIT_VERSION.read_text().strip() if KIT_VERSION.exists() else ""
+    ref = f"refs/heads/{KIT_BRANCH}"
     try:
-        refs = _git("ls-remote", "--tags", "--refs", KIT_REPO, "v*").decode()
+        out = _git("ls-remote", KIT_REPO, ref).decode().split()
     except Exception as e:
         print(f"кит: не удалось проверить обновления ({e.__class__.__name__}), остаётся {cur or 'текущая версия'}")
         return
-    tags = [l.split("refs/tags/", 1)[1] for l in refs.splitlines() if "refs/tags/" in l]
-    tags = sorted((t for t in tags if _ver(t)), key=_ver)
-    if not tags:
-        print("кит: в ките нет версий (тегов vN), обновлять нечего"); return
-    new = tags[-1]
-    if cur and _ver(cur) and _ver(new) <= _ver(cur):
+    if len(out) < 2 or not re.fullmatch(r"[0-9a-f]{40}", out[0]):
+        print(f"кит: в ките нет ветки {KIT_BRANCH}, обновлять нечего"); return
+    sha = out[0]
+    new = sha[:12]
+    if cur == new:
         print(f"кит: актуален ({cur})"); return
     with tempfile.TemporaryDirectory() as tmp:
         try:
             _git("init", "-q", "--bare", tmp)
-            _git("fetch", "-q", "--depth", "1", "--no-tags", KIT_REPO, f"refs/tags/{new}:refs/tags/{new}", cwd=tmp)
-            got = {f: _git("show", f"{new}:{f}", cwd=tmp) for f in KIT_FILES}
+            _git("fetch", "-q", "--depth", "1", "--no-tags", KIT_REPO, f"{ref}:refs/kit", cwd=tmp)
+            if _git("rev-parse", "refs/kit", cwd=tmp).decode().strip() != sha:
+                print(f"кит: ветка {KIT_BRANCH} сдвинулась во время загрузки, обновление в следующий раз"); return
+            got = {f: _git("show", f"refs/kit:{f}", cwd=tmp) for f in KIT_FILES}
             try:
-                settings = _git("show", f"{new}:.claude/settings.json", cwd=tmp)
+                settings = _git("show", "refs/kit:.claude/settings.json", cwd=tmp)
             except Exception:
                 settings = None
         except Exception as e:
