@@ -1,9 +1,10 @@
 {
   "permissions": {
     "allow": [
+      "Bash(python3 tools/backup.py:*)",
+      "Bash(python3 -I tools/backup.py:*)",
+      "Bash(tools/backup.py:*)",
       "Bash(python3 scripts/backup.py:*)",
-      "Bash(python3 -I scripts/backup.py:*)",
-      "Bash(scripts/backup.py:*)",
       "Bash(git pull:*)",
       "Bash(git status:*)",
       "Bash(git add:*)",
