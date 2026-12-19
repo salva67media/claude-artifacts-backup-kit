@@ -387,7 +387,8 @@ def _tool(name, short):
 def _from_artifact_tool(text):
     """Ответ встроенного инструмента Artifact (list / list files / list assets) в тот же вид,
     что у инструментов claude-artifacts. id артефакта — id из ссылки, sha256 файлов — начало."""
-    if re.search(r"^\d+ published artifacts", text, re.M):
+    head = re.search(r"^(\d+) (?:published )?artifacts\b", text, re.M)
+    if head:
         out = []
         for rel, kind, title, url, upd in re.findall(
                 r"^- \((mine|shared)[^,)]*(?:, ([^)]*))?\) (.*) — (https://claude\.ai/artifact/\S+)"
@@ -395,7 +396,9 @@ def _from_artifact_tool(text):
             kind = "" if kind == "web page, not a Doc" else kind
             out.append({"slug": url.rsplit("/", 1)[1], "title": title, "url": url, "rel": rel,
                         "type_title": kind, "kind": kind, "updated_at": upd})
-        return ("list", out)
+        # есть ли следующая страница: сервер называет page_token / next_page_token
+        more = bool(re.search(r"page_token", text))
+        return ("list", out, int(head.group(1)), more)
     m = re.search(r"Published files of https://claude\.ai/artifact/(\S+) \(version ([^)]+)\)", text)
     if m:
         rows = [{"path": p, "content_type": ct, "size": int(s), "sha256": h} for p, ct, s, h in
@@ -435,11 +438,19 @@ def cmd_plan(work):
     после скачивания она подхватит новые файлы."""
     work = Path(work); work.mkdir(parents=True, exist_ok=True)
     listing, files, assets, texts = None, {}, {}, {}
+    list_total, list_more = None, False  # для встроенного Artifact: сколько всего и есть ли ещё страницы
     for name, inp, text in tool_calls():
         if name == "Artifact":  # встроенный инструмент Artifact: ответы текстом
             got = _from_artifact_tool(text)
             if got and got[0] == "list":
-                listing = got[1]
+                if inp.get("scope", "mine") != "mine" or inp.get("type") or inp.get("type_url"):
+                    continue  # чужие артефакты и списки по типу в бэкап не идут
+                if inp.get("page_token") and listing is not None:  # следующая страница списка
+                    seen = {a["url"] for a in listing}
+                    listing = listing + [a for a in got[1] if a["url"] not in seen]
+                else:
+                    listing = list(got[1])
+                list_total, list_more = got[2], got[3]
             elif got and got[0] == "files":
                 files[got[1]] = got[2]
             elif got and got[0] == "assets":
@@ -465,6 +476,12 @@ def cmd_plan(work):
                     texts[o["sha256"]] = body
     if listing is None:
         print("в журнале нет ответа list_artifacts: сначала вызвать его"); sys.exit(1)
+    incomplete = list_more or (list_total is not None and len(listing) < list_total)
+    if incomplete:
+        print(f"СТОП: список артефактов неполный (получено {len(listing)}"
+              + (f" из {list_total}" if list_total else "") + ") — дочитать Artifact list с page_token"
+              " из последнего ответа и снова запустить plan; ничего не архивировать")
+        sys.exit(1)
     mine = [a for a in listing if a.get("rel") == "mine"]
     if not mine:
         print("СТОП: список артефактов пуст, ничего не делаем"); sys.exit(1)
