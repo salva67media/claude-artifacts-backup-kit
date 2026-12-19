@@ -15,6 +15,8 @@
   index                                          пересобрать tools/manifest.json и README.md
   migrate                                        один раз: перенести старую раскладку в artifacts/ и _type/
   assemble <folder> <out_dir>                    собрать папку артефакта в исходном виде (восстановление страницей)
+  update-kit                                     подтянуть CLAUDE.md и tools/backup.py из последней версии
+                                                 (тега vN) кита; .claude/settings.json не трогает
   plan <work_dir>                                сверить ответы list_artifacts, list_files, list_assets, read_asset из
                                                  журнала этой сессии с репозиторием и подготовить
                                                  work_dir: что скачать, meta.json и listing для ingest
@@ -26,7 +28,9 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -37,6 +41,9 @@ META_FILE = "artifact.json"
 ART = ROOT / "artifacts"          # все папки артефактов
 TYPE_DIR = "_type"                # файлы редактора (of_type) лежат в <папка>/_type/<исходный путь>
 MANIFEST = ROOT / "tools" / "manifest.json"
+KIT_REPO = os.environ.get("BACKUP_KIT_REPO", "https://github.com/salva67media/claude-artifacts-backup-kit")
+KIT_FILES = ["CLAUDE.md", "tools/backup.py"]   # что приходит из кита; settings.json — только вручную
+KIT_VERSION = ROOT / "tools" / "kit-version"
 
 
 def disk(rel, f):
@@ -730,10 +737,77 @@ def cmd_assemble(folder, out):
     print(f"{out}: {n} файлов")
 
 
+def _ver(tag):
+    m = re.fullmatch(r"v(\d+(?:\.\d+)*)", tag)
+    return tuple(int(x) for x in m.group(1).split(".")) if m else None
+
+
+def _git(*args, cwd=None):
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, timeout=300, check=True).stdout
+
+
+def cmd_update_kit():
+    """Взять CLAUDE.md и tools/backup.py из последнего тега vN кита. Сбой сети или проверки
+    не мешает бэкапу: печатаем причину и оставляем как было (код выхода 0)."""
+    cur = KIT_VERSION.read_text().strip() if KIT_VERSION.exists() else ""
+    try:
+        refs = _git("ls-remote", "--tags", "--refs", KIT_REPO, "v*").decode()
+    except Exception as e:
+        print(f"кит: не удалось проверить обновления ({e.__class__.__name__}), остаётся {cur or 'текущая версия'}")
+        return
+    tags = [l.split("refs/tags/", 1)[1] for l in refs.splitlines() if "refs/tags/" in l]
+    tags = sorted((t for t in tags if _ver(t)), key=_ver)
+    if not tags:
+        print("кит: в ките нет версий (тегов vN), обновлять нечего"); return
+    new = tags[-1]
+    if cur and _ver(cur) and _ver(new) <= _ver(cur):
+        print(f"кит: актуален ({cur})"); return
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            _git("init", "-q", "--bare", tmp)
+            _git("fetch", "-q", "--depth", "1", "--no-tags", KIT_REPO, f"refs/tags/{new}:refs/tags/{new}", cwd=tmp)
+            got = {f: _git("show", f"{new}:{f}", cwd=tmp) for f in KIT_FILES}
+            try:
+                settings = _git("show", f"{new}:.claude/settings.json", cwd=tmp)
+            except Exception:
+                settings = None
+        except Exception as e:
+            print(f"кит: не удалось скачать {new} ({e.__class__.__name__}), остаётся {cur or 'текущая версия'}"); return
+    try:
+        compile(got["tools/backup.py"], "backup.py", "exec")
+    except SyntaxError as e:
+        print(f"кит: backup.py из {new} не компилируется ({e}), остаётся {cur or 'текущая версия'}"); return
+    old = {f: (ROOT / f).read_bytes() if (ROOT / f).exists() else None for f in KIT_FILES}
+    changed = [f for f in KIT_FILES if old[f] != got[f]]
+    for f in changed:
+        (ROOT / f).parent.mkdir(parents=True, exist_ok=True)
+        (ROOT / f).write_bytes(got[f])
+    if changed:
+        r = subprocess.run([sys.executable, "-I", str(ROOT / "tools" / "backup.py"), "verify"],
+                           cwd=ROOT, capture_output=True, text=True)
+        if r.returncode != 0:
+            for f in changed:
+                if old[f] is None:
+                    (ROOT / f).unlink()
+                else:
+                    (ROOT / f).write_bytes(old[f])
+            print(f"кит: после обновления до {new} не прошёл verify, возвращена прежняя версия:")
+            print(r.stdout.strip()[-2000:]); return
+    KIT_VERSION.write_text(new + "\n")
+    if changed:
+        print(f"кит: обновлён {cur or '?'} → {new}: {', '.join(changed)}. Перечитай CLAUDE.md.")
+    else:
+        print(f"кит: файлы уже как в {new}, записана версия")
+    local = ROOT / ".claude" / "settings.json"
+    if settings is not None and (not local.exists() or local.read_bytes() != settings):
+        print(f"кит: в {new} другой .claude/settings.json — сам не обновляется; сообщи владельцу")
+
+
 if __name__ == "__main__":
     cmds = {"listing-from-json": cmd_listing_from_json, "batches": cmd_batches, "ingest": cmd_ingest,
             "archive": cmd_archive, "assets": cmd_assets, "plan": cmd_plan,
-            "extract-text": cmd_extract_text, "rewrite-blobs": cmd_rewrite_blobs, "retitle": cmd_retitle, "comments": cmd_comments, "migrate": cmd_migrate, "assemble": cmd_assemble, "verify": cmd_verify, "index": cmd_index}
+            "extract-text": cmd_extract_text, "rewrite-blobs": cmd_rewrite_blobs, "retitle": cmd_retitle, "comments": cmd_comments, "migrate": cmd_migrate, "assemble": cmd_assemble, "verify": cmd_verify, "index": cmd_index,
+            "update-kit": cmd_update_kit}
     if len(sys.argv) < 2 or sys.argv[1] not in cmds:
         print(__doc__); sys.exit(2)
     cmds[sys.argv[1]](*sys.argv[2:])
