@@ -448,6 +448,27 @@ def is_type_file(meta_type, path):
     return bool(meta_type) and (path.startswith("artifact-type/") or path in ("SKILL.md", "index.html"))
 
 
+TEXT_EXT = (".js", ".mjs", ".css", ".json", ".md", ".html", ".htm", ".txt", ".svg", ".xml")
+
+
+def _type_paths(o):
+    """Файлы типа, которые list_files отдаёт строкой of_type_paths_and_bytes («путь размер» на строку,
+    без sha256), в виде строк списка files. sha256 у них нет: его даёт ответ read_file."""
+    raw = o.get("of_type_paths_and_bytes")
+    if not isinstance(raw, str):
+        return []
+    have = {f.get("path") for f in o.get("files", [])}
+    out = []
+    for line in raw.splitlines():
+        path, _, size = line.strip().rpartition(" ")
+        if not path or not size.isdigit() or path in have:
+            continue
+        ct = "text/plain" if path.lower().endswith(TEXT_EXT) else "application/octet-stream"
+        out.append({"path": path, "size": int(size), "of_type": True, "sha256": None,
+                    "content_type": ct, "sha_from_read": True})
+    return out
+
+
 def _downloads(work, slug):
     """Папки, куда клиент сохраняет файлы read_file (paths) и read_asset: …/artifact-files/<slug>/"""
     roots = [Path(os.environ["BACKUP_DOWNLOADS"])] if os.environ.get("BACKUP_DOWNLOADS") else []
@@ -469,6 +490,7 @@ def cmd_plan(work):
     после скачивания она подхватит новые файлы."""
     work = Path(work); work.mkdir(parents=True, exist_ok=True)
     listing, files, assets, texts = None, {}, {}, {}
+    served = {}  # (slug, путь) -> (размер, sha256, версия) из ответов read_file
     list_total, list_more = None, False  # для встроенного Artifact: сколько всего и есть ли ещё страницы
     for name, inp, text in tool_calls():
         if name == "Artifact":  # встроенный инструмент Artifact: ответы текстом
@@ -493,7 +515,14 @@ def cmd_plan(work):
         elif _tool(name, "list_files"):
             o = _json_with(text, "files")
             if o and o.get("slug"):
+                o["files"] = list(o.get("files", [])) + _type_paths(o)
                 files[o["slug"]] = o
+        elif _tool(name, "read_file") and inp.get("paths"):
+            o = _json_with(text, "files")
+            if o and o.get("slug"):
+                for x in o.get("files", []):
+                    if x.get("path") and x.get("sha256") and x.get("size") is not None:
+                        served[(o["slug"], x["path"])] = (x["size"], x["sha256"], o.get("version"))
         elif _tool(name, "list_assets") and inp.get("slug"):
             o = _json_with(text, "assets")
             if o is not None:
@@ -530,7 +559,7 @@ def cmd_plan(work):
             if c.is_file():
                 index.setdefault((c.stat().st_size, sha256(c)[:HP]), c)
     report = {k: [] for k in ("changed", "new", "same", "retitle", "docs", "no_files", "assets",
-                              "archive", "skipped", "db")}
+                              "archive", "skipped", "db", "type_dl")}
     for a in mine:
         slug, title, url = a["slug"], a.get("title") or "", a.get("url")
         slug = slug if slug in metas else by_url.get(url, slug)
@@ -552,8 +581,26 @@ def cmd_plan(work):
         ver = lf.get("version")
         if a.get("version") and ver != a.get("version"):
             print(f"ВНИМАНИЕ {key}: версия list_files {ver} ≠ list_artifacts {a.get('version')} — повторить list_files")
-        rows = []
+        rows, pending = [], 0
+        # Файлы типа из of_type_paths_and_bytes приходят без sha256. Если тип не менялся (те же размеры,
+        # те же SKILL.md и index.html), sha256 берём из artifact.json; иначе — из ответа read_file этой версии,
+        # а пока его нет, файл ставится на скачивание.
+        old_all = (old or {}).get("files", {})
+        typed = [f for f in lf["files"] if f.get("sha_from_read")]
+        same_type = bool(old) and all(
+            f["path"] in old_all and old_all[f["path"]]["size"] == f["size"] for f in typed) and all(
+            f["path"] in old_all and old_all[f["path"]]["sha256"].startswith(f["sha256"])
+            for f in lf["files"] if f.get("of_type") and f.get("sha256") and not f.get("sha_from_read"))
         for f in lf["files"]:
+            if f.get("sha_from_read"):
+                s = served.get((a["slug"], f["path"]))
+                if s and s[0] == f["size"] and s[2] == ver:
+                    rows.append(dict(f, sha256=s[1]))
+                elif same_type:
+                    rows.append(dict(f, sha256=old_all[f["path"]]["sha256"]))
+                else:
+                    rows.append(dict(f, sha256="", pending=True)); pending += 1
+                continue
             if not f.get("sha256") or f.get("size") is None:
                 report["skipped"].append((key, f["path"], "нет sha256/size (файл из другого артефакта или одиночная страница)"))
                 continue
@@ -563,8 +610,14 @@ def cmd_plan(work):
         with open(work / f"{key}.tsv", "w") as out:
             for f in rows:
                 of = bool(f.get("of_type")) if "of_type" in f else is_type_file(kind, f["path"])
-                out.write(f"{f['size']}\t{int(of)}\t{f['path']}\t{f['sha256']}\n")
                 dst = stage / f["path"]
+                if f.get("pending"):  # sha256 ещё неизвестен: «-» не совпадёт ни с чем, ingest откажет
+                    out.write(f"{f['size']}\t{int(of)}\t{f['path']}\t-\n")
+                    if dst.is_file():
+                        dst.unlink()
+                    dl.append(f)
+                    continue
+                out.write(f"{f['size']}\t{int(of)}\t{f['path']}\t{f['sha256']}\n")
                 if dst.is_file() and dst.stat().st_size == f["size"] and sha256(dst).startswith(f["sha256"]):
                     continue
                 src = index.get((f["size"], f["sha256"][:HP]))
@@ -596,7 +649,7 @@ def cmd_plan(work):
         (work / f"{key}.dl-batches.json").write_text(json.dumps(batches, ensure_ascii=False))
         old_files = {k: v for k, v in (old or {}).get("files", {}).items()
                      if not k.startswith("_assets/") and k != "_comments.json"}
-        changed = set(old_files) != {f["path"] for f in rows} or any(
+        changed = bool(pending) or set(old_files) != {f["path"] for f in rows} or any(
             not old_files[f["path"]]["sha256"].startswith(f["sha256"]) or old_files[f["path"]]["size"] != f["size"] for f in rows if f["path"] in old_files)
         if old:
             meta = {k: v for k, v in old.items() if k not in ("files", "backed_up_at")}
@@ -609,6 +662,8 @@ def cmd_plan(work):
         meta.update({"version": ver, "updated_at": a.get("updated_at") if not old or old.get("version") != ver
                      else old.get("updated_at")})
         (work / f"{key}.meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2))
+        if pending:
+            report["type_dl"].append((key, pending))
         if not old:
             report["new"].append((key, slug, len(rows), len(dl), len(batches), title))
         elif changed or old.get("version") != ver:
@@ -656,6 +711,8 @@ def cmd_plan(work):
     for key, slug, n, k, b, folder in report["changed"]:
         p(f"ИЗМЕНЁН {key} ({folder}, {slug}): файлов {n}, скачать {k} ({b} пачек read_file из {key}.dl-batches.json)")
     p(f"без изменений: {len(report['same'])}")
+    for key, n in report["type_dl"]:
+        p(f"ТИП ОБНОВЛЁН {key}: {n} файлов типа без sha256 в списке входят в пачки; sha256 возьмётся из ответа read_file")
     for slug, title in report["retitle"]:
         p(f"ПЕРЕИМЕНОВАН {slug}: retitle {slug} «{title}»")
     for key, slug, n, need in report["assets"]:
